@@ -12,6 +12,12 @@ import yfinance as yf
 
 warnings.filterwarnings("ignore")
 
+# ---- Filter settings (yahan se badal sakte ho) ----
+VOL_MULT = 1.5    # volume > 1.5 x pichle 1 hafte ka average
+NEAR_HIGH = 15    # price 52-week high se max 15% neeche
+MAX_RISK = 10     # CMP se stop loss tak max 10%
+MAX_CHASE = 3     # CMP entry se max 3% upar
+
 URLS = {
     "nifty500": "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
     "nifty200": "https://archives.nseindia.com/content/indices/ind_nifty200list.csv",
@@ -98,7 +104,39 @@ def darvas_breakouts(df, confirm=3):
     return events
 
 
-def screen_one(df, tf, lookback, confirm):
+def market_status():
+    """Nifty 50 apne 50 aur 200 EMA ke upar hai ya nahi."""
+    try:
+        d = yf.download("^NSEI", period="3y", interval="1d",
+                        auto_adjust=True, progress=False)
+        if isinstance(d.columns, pd.MultiIndex):
+            d.columns = d.columns.get_level_values(0)
+        c = d["Close"].dropna()
+        e50 = float(ema(c, 50).iloc[-1])
+        e200 = float(ema(c, 200).iloc[-1])
+        last = float(c.iloc[-1])
+        return {"ok": last > e50 and last > e200,
+                "last": last, "e50": e50, "e200": e200}
+    except Exception as e:
+        print(f"Market filter data nahi mila ({e}); filter skip", file=sys.stderr)
+        return None
+
+
+def trend_ok(d, near_high):
+    """Price 200 EMA ke upar, 50 EMA > 200 EMA, aur 52-week high ke paas."""
+    d = d.dropna(subset=["Close", "High"])
+    if len(d) < 220:
+        return False
+    c = d["Close"]
+    e50 = ema(c, 50).iloc[-1]
+    e200 = ema(c, 200).iloc[-1]
+    hi52 = d["High"].iloc[-252:].max()
+    last = c.iloc[-1]
+    return bool(last > e200 and e50 > e200 and last >= hi52 * (1 - near_high / 100))
+
+
+def screen_one(df, tf, lookback, confirm, vol_mult=VOL_MULT,
+               max_risk=MAX_RISK, max_chase=MAX_CHASE):
     df = df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
     if len(df) < 70:
         return None
@@ -114,7 +152,7 @@ def screen_one(df, tf, lookback, confirm):
         return None
     if not last["RSI"] > 60:
         return None
-    if not last["Volume"] > last["VolAvg"]:
+    if not last["Volume"] > vol_mult * last["VolAvg"]:
         return None
 
     events = darvas_breakouts(df, confirm)
@@ -128,15 +166,21 @@ def screen_one(df, tf, lookback, confirm):
     sl = round(bot, 2)
     if entry <= sl:
         return None
+    cmp_ = float(last["Close"])
+    if cmp_ > entry * (1 + max_chase / 100):
+        return None
+    risk_cmp = (cmp_ - sl) / cmp_ * 100
+    if risk_cmp > max_risk:
+        return None
     risk = entry - sl
     return {
         "Timeframe": tf,
-        "CMP": round(last["Close"], 2),
+        "CMP": round(cmp_, 2),
         "BoxTop": round(top, 2),
         "BoxBottom": round(bot, 2),
         "Entry": entry,
         "StopLoss": sl,
-        "Risk%": round(risk / entry * 100, 2),
+        "Risk%": round(risk_cmp, 2),
         "Target1:2": round(entry + 2 * risk, 2),
         "Target1:3": round(entry + 3 * risk, 2),
         "RSI": round(last["RSI"], 1),
@@ -191,8 +235,15 @@ def send_telegram(text):
             print(f"TELEGRAM ERROR: {e}", file=sys.stderr)
 
 
-def build_message(res):
-    lines = [f"Darvas Box Signals - {datetime.now():%d %b %Y}"]
+def market_line(mk):
+    if not mk:
+        return "Market filter: data nahi mila (skip)"
+    return (f"Nifty {mk['last']:.0f} | 50EMA {mk['e50']:.0f} | "
+            f"200EMA {mk['e200']:.0f} -> {'OK' if mk['ok'] else 'KAMZOR'}")
+
+
+def build_message(res, mk):
+    lines = [f"Darvas Box Signals - {datetime.now():%d %b %Y}", market_line(mk)]
     for tf in ("Daily", "Weekly"):
         sub = res[res.Timeframe == tf]
         lines.append(f"\n{tf.upper()} ({len(sub)})")
@@ -201,7 +252,7 @@ def build_message(res):
         for _, r in sub.iterrows():
             lines.append(
                 f"{r.Symbol} | CMP {r.CMP}\n"
-                f"Entry {r.Entry} | SL {r.StopLoss} ({r['Risk%']}%)\n"
+                f"Entry {r.Entry} | SL {r.StopLoss} (risk {r['Risk%']}%)\n"
                 f"T1:2 {r['Target1:2']} | T1:3 {r['Target1:3']}\n"
                 f"RSI {r.RSI} | Vol x{r['Vol/Avg']}\n"
             )
@@ -215,25 +266,48 @@ def main():
     ap.add_argument("--file")
     ap.add_argument("--lookback", type=int, default=1)
     ap.add_argument("--confirm", type=int, default=3)
+    ap.add_argument("--vol-mult", type=float, default=VOL_MULT)
+    ap.add_argument("--near-high", type=float, default=NEAR_HIGH)
+    ap.add_argument("--max-risk", type=float, default=MAX_RISK)
+    ap.add_argument("--max-chase", type=float, default=MAX_CHASE)
+    ap.add_argument("--no-market", action="store_true",
+                    help="Nifty market filter band karo")
     args = ap.parse_args()
+
+    mk = None if args.no_market else market_status()
+    if mk:
+        print(market_line(mk))
+    if mk and not mk["ok"]:
+        msg = (f"Darvas Box - {datetime.now():%d %b %Y}\n{market_line(mk)}\n"
+               "Nifty 50/200 EMA ke neeche hai, isliye aaj koi signal nahi (market filter).")
+        print(msg)
+        send_telegram(msg)
+        return
 
     symbols = get_symbols(args.universe, args.file)
     data = download(symbols)
 
     rows = []
+    passed = 0
     for sym, d in data.items():
+        if not trend_ok(d, args.near_high):
+            continue
+        passed += 1
         for tf, frame in (("Daily", d), ("Weekly", to_weekly(d))):
             try:
-                r = screen_one(frame, tf, args.lookback, args.confirm)
+                r = screen_one(frame, tf, args.lookback, args.confirm,
+                               args.vol_mult, args.max_risk, args.max_chase)
             except Exception:
                 r = None
             if r:
                 r["Symbol"] = sym
                 rows.append(r)
+    print(f"Trend filter pass: {passed} / {len(data)} stocks")
 
     if not rows:
         print("Aaj koi stock criteria match nahi kar raha.")
-        send_telegram(f"Darvas Box - {datetime.now():%d %b %Y}\nAaj koi stock criteria match nahi kar raha.")
+        send_telegram(f"Darvas Box - {datetime.now():%d %b %Y}\n{market_line(mk)}\n"
+                      "Aaj koi stock criteria match nahi kar raha.")
         return
 
     res = pd.DataFrame(rows)
@@ -252,7 +326,7 @@ def main():
     fname = f"darvas_signals_{datetime.now():%Y%m%d}.csv"
     res.to_csv(fname, index=False)
     print(f"\nSaved: {fname}")
-    send_telegram(build_message(res))
+    send_telegram(build_message(res, mk))
 
 
 if __name__ == "__main__":
